@@ -7,8 +7,16 @@ import {
 import { channelLog, logger } from "./log.js";
 import { scheduleTask } from "../helpers/schedule.js";
 import { CHANNELS } from "../constants/channels.js";
+import {
+  StageSession,
+  stageJoin,
+  stageLeave,
+  stageReport,
+} from "./stage-stats.js";
 
 const voiceChannelJoinTimestamps: Record<string, Record<string, number>> = {};
+// ponytail: in-memory; a restart mid-Stage drops that Stage's report
+const stageSessions = new Map<string, StageSession>();
 
 const getTimeInChannel = (
   channel: VoiceBasedChannel | null,
@@ -53,31 +61,58 @@ const voiceActivity = (bot: Client) => {
     });
   });
 
+  bot.on("stageInstanceCreate", (stage) => {
+    const session: StageSession = {
+      topic: stage.topic,
+      start: Date.now(),
+      listeners: new Map(),
+    };
+    stageSessions.set(stage.channelId, session);
+    stage.channel?.members.forEach((m) =>
+      stageJoin(session, m.id, m.displayName),
+    );
+    logger.log(
+      "STAGE",
+      `Tracking listeners for "${stage.topic}" in <#${stage.channelId}>.`,
+      "vcLog",
+    );
+  });
+
+  bot.on("stageInstanceDelete", (stage) => {
+    const session = stageSessions.get(stage.channelId);
+    if (!session) return;
+    stageSessions.delete(stage.channelId);
+    stageReport(session, Date.now()).forEach((msg) =>
+      logger.log("STAGE", msg, "vcLog"),
+    );
+  });
+
   bot.on("voiceStateUpdate", (oldState, newState) => {
-    const { member, channel } = newState;
-    if (!member) {
-      return;
-    }
+    const { member } = newState;
+    // Mute/deafen/stream changes also fire this; only care about moves.
+    if (!member || oldState.channelId === newState.channelId) return;
 
-    if (channel) {
-      voiceChannelJoinTimestamps[channel.id] ??= {};
-      voiceChannelJoinTimestamps[channel.id][member.id] = Date.now();
-
-      logger.log("VOICE", `<@${member.id}> joined <#${channel.id}>.`, "vcLog");
-    } else if (!channel) {
-      const { channel: cachedChannel } = oldState;
-      if (!cachedChannel) return;
-
-      voiceChannelJoinTimestamps[cachedChannel.id] ??= {};
-
+    const { channel: oldChannel } = oldState;
+    if (oldChannel) {
       logger.log(
         "VOICE",
-        `<@${member.id}> was in <#${cachedChannel.id}> for ${getTimeInChannel(
-          cachedChannel,
+        `<@${member.id}> was in <#${oldChannel.id}> for ${getTimeInChannel(
+          oldChannel,
           member.id,
         )} minutes.`,
         "vcLog",
       );
+      const session = stageSessions.get(oldChannel.id);
+      if (session) stageLeave(session, member.id);
+    }
+
+    const { channel } = newState;
+    if (channel) {
+      voiceChannelJoinTimestamps[channel.id] ??= {};
+      voiceChannelJoinTimestamps[channel.id][member.id] = Date.now();
+      logger.log("VOICE", `<@${member.id}> joined <#${channel.id}>.`, "vcLog");
+      const session = stageSessions.get(channel.id);
+      if (session) stageJoin(session, member.id, member.displayName);
     }
   });
 };
